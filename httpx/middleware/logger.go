@@ -9,6 +9,24 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// logAttrsKey holds the fields added with AddLogAttrs.
+const logAttrsKey = "microjet.logAttrs"
+
+// AddLogAttrs adds fields to this request's access-log line. The Logger
+// middleware runs first and writes the line after every later handler has run,
+// so middleware that learns something about the request (the caller, the
+// tenant) can't otherwise get it onto that line. Fields are appended after the
+// standard ones, in the order added. It does nothing without the Logger
+// middleware.
+func AddLogAttrs(c *gin.Context, attrs ...slog.Attr) {
+	if len(attrs) == 0 {
+		return
+	}
+	existing, _ := c.Get(logAttrsKey)
+	list, _ := existing.([]slog.Attr)
+	c.Set(logAttrsKey, append(list, attrs...))
+}
+
 // Logger logs one access-log line per request. minLevel optionally raises the
 // floor for those lines (see ServerConfig.LogLevel): "warn" logs only 4xx/5xx,
 // "error" only 5xx. It gates just the access-log line — the request-scoped logger
@@ -47,6 +65,11 @@ func Logger(logger *slog.Logger, minLevel string) gin.HandlerFunc {
 			slog.String("path", path),
 			slog.String("ip", c.ClientIP()),
 			slog.String("user-agent", c.Request.UserAgent()),
+		}
+		if extra, ok := c.Get(logAttrsKey); ok {
+			if list, ok := extra.([]slog.Attr); ok {
+				attrs = append(attrs, list...)
+			}
 		}
 
 		// Gate only the access-log line by the component level; the context

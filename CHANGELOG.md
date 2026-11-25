@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`httpx/middleware.AddLogAttrs(c, attrs...)` adds fields to a request's
+  access-log line.** The Logger middleware runs first and writes the line after
+  the rest of the chain, so later middleware (a caller check, the tenant) had no
+  way to get what it learned onto that line. Fields go after the standard ones,
+  in the order added. Without any call the line is unchanged.
+
 ## [0.42.0] - 2026-10-16
 
 ### Added
