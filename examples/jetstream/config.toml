@@ -11,9 +11,14 @@ format = "text"
 url = "nats://localhost:4222"
 
 [messaging.jetstream]
-# Prefix for the derived durable consumer name (so two services on the same
-# subject get distinct durables).
+# Optional prefix for durable consumer names, which are <queue>_<subject>.
 durablePrefix = "jsdemo"
+# Where a queue consumer starts when first created: "new" (default) or "all"
+# (every message still in the stream). An existing consumer keeps its start.
+deliverPolicy = "new"
+# true: Publish and QueueSubscribe fail for a subject no stream covers, instead
+# of using core NATS.
+requireStream = false
 # Redelivery timeout: a naked (failed) message is redelivered after this.
 ackWait = "2s"
 # Delivery attempts before a message is terminated and sent to the dead-letter
@@ -22,7 +27,11 @@ maxDeliver = 5
 deadLetterSubject = "dlq.orders"
 
 # Streams are ensured (created or updated) on connect. Leave this out when the
-# stream is provisioned by your infrastructure instead.
+# stream is provisioned by your infrastructure instead. A service that consumes
+# a stream another service owns sets createOnly = true: it creates the stream
+# only if it is missing and never changes it.
 [[messaging.jetstream.streams]]
 name = "ORDERS"
 subjects = ["orders.>"]
+maxAge = "168h"
+# createOnly = false

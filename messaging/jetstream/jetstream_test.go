@@ -102,18 +102,17 @@ func TestPublishThenSubscribeRoundTrip(t *testing.T) {
 	}
 }
 
-// TestPublishedBeforeSubscribeIsDelivered is the JetStream value proposition: a
-// message published while no consumer exists is retained and delivered once a
-// durable consumer subscribes — the at-least-once guarantee core NATS lacks.
-func TestPublishedBeforeSubscribeIsDelivered(t *testing.T) {
-	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5})
+// TestDeliverAllDeliversEarlierMessages: with deliverPolicy "all", a new queue
+// consumer gets the messages already in the stream.
+func TestDeliverAllDeliversEarlierMessages(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5, DeliverPolicy: "all"})
 
 	if err := c.Publish(context.Background(), messaging.Message{Subject: "events.retained", Data: []byte("kept")}); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 
 	got := make(chan []byte, 1)
-	if _, err := c.Subscribe(context.Background(), "events.retained", func(_ context.Context, m *messaging.Message) error {
+	if _, err := c.QueueSubscribe(context.Background(), "events.retained", "workers", func(_ context.Context, m *messaging.Message) error {
 		got <- m.Data
 		return nil
 	}); err != nil {
@@ -134,7 +133,7 @@ func TestRedeliveryThenSuccess(t *testing.T) {
 
 	var attempts atomic.Int32
 	done := make(chan struct{})
-	if _, err := c.Subscribe(context.Background(), "events.retry", func(_ context.Context, _ *messaging.Message) error {
+	if _, err := c.QueueSubscribe(context.Background(), "events.retry", "workers", func(_ context.Context, _ *messaging.Message) error {
 		if attempts.Add(1) < 3 {
 			return context.DeadlineExceeded // fail the first two attempts
 		}
@@ -172,7 +171,7 @@ func TestDeadLetterAfterMaxDeliver(t *testing.T) {
 		t.Fatalf("dlq subscribe: %v", err)
 	}
 
-	if _, err := c.Subscribe(context.Background(), "events.poison", func(_ context.Context, _ *messaging.Message) error {
+	if _, err := c.QueueSubscribe(context.Background(), "events.poison", "workers", func(_ context.Context, _ *messaging.Message) error {
 		return context.DeadlineExceeded // always fail
 	}); err != nil {
 		t.Fatalf("subscribe: %v", err)
@@ -225,6 +224,323 @@ func TestDurableNameSanitizes(t *testing.T) {
 	plain := (&Client{}).durableName("orders.created")
 	if plain != "orders_created" {
 		t.Fatalf("durableName without prefix = %q, want orders_created", plain)
+	}
+}
+
+func TestQueueDurableNameIncludesSubject(t *testing.T) {
+	c := &Client{}
+	completed := c.queueDurableName("store-service", "payment.v1.payment.completed")
+	canceled := c.queueDurableName("store-service", "payment.v1.payment.canceled")
+	if completed != "store-service_payment_v1_payment_completed" {
+		t.Fatalf("queueDurableName = %q, want store-service_payment_v1_payment_completed", completed)
+	}
+	if completed == canceled {
+		t.Fatalf("one queue on two subjects shares durable %q", completed)
+	}
+
+	prefixed := (&Client{Config: Config{JetStream: JetStreamConfig{DurablePrefix: "svc"}}}).
+		queueDurableName("workers", "orders.created")
+	if prefixed != "svc_workers_orders_created" {
+		t.Fatalf("queueDurableName with prefix = %q, want svc_workers_orders_created", prefixed)
+	}
+}
+
+// TestQueueSubscribeSameQueueSeveralSubjects mirrors a service that handles
+// several event subjects in one queue group: each handler must receive only its
+// own subject, and every subject must be consumed.
+func TestQueueSubscribeSameQueueSeveralSubjects(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5})
+
+	subjects := []string{"events.pay.completed", "events.pay.failed", "events.pay.canceled"}
+	got := make(map[string]chan string, len(subjects))
+	for _, subject := range subjects {
+		ch := make(chan string, 10)
+		got[subject] = ch
+		if _, err := c.QueueSubscribe(context.Background(), subject, "store-service", func(_ context.Context, m *messaging.Message) error {
+			ch <- m.Subject
+			return nil
+		}); err != nil {
+			t.Fatalf("queue subscribe %s: %v", subject, err)
+		}
+	}
+
+	for _, subject := range subjects {
+		if err := c.Publish(context.Background(), messaging.Message{Subject: subject, Data: []byte("x")}); err != nil {
+			t.Fatalf("publish %s: %v", subject, err)
+		}
+	}
+
+	for _, subject := range subjects {
+		select {
+		case delivered := <-got[subject]:
+			if delivered != subject {
+				t.Fatalf("handler for %s received a message on %s", subject, delivered)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("handler for %s received nothing", subject)
+		}
+	}
+	// Anything else arriving means a message reached the wrong handler or twice.
+	time.Sleep(300 * time.Millisecond)
+	for _, subject := range subjects {
+		select {
+		case extra := <-got[subject]:
+			t.Fatalf("handler for %s received an extra message on %s", subject, extra)
+		default:
+		}
+	}
+}
+
+// connectClient connects a Client with exactly the given JetStream config (no
+// EVENTS stream added) and closes it at cleanup.
+func connectClient(t *testing.T, url string, js JetStreamConfig) *Client {
+	t.Helper()
+	c := New()
+	c.Config = Config{URL: url, JetStream: js}
+	if err := c.Connect(); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// collect returns a handler that sends each message's data to the returned
+// channel.
+func collect() (chan string, messaging.Handler) {
+	ch := make(chan string, 10)
+	return ch, func(_ context.Context, m *messaging.Message) error {
+		ch <- string(m.Data)
+		return nil
+	}
+}
+
+// expect waits for want on ch.
+func expect(t *testing.T, ch chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("received %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("did not receive %q", want)
+	}
+}
+
+// expectNothing fails if anything arrives on ch within a short wait.
+func expectNothing(t *testing.T, ch chan string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		t.Fatalf("received %q, want nothing", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func publish(t *testing.T, c *Client, subject, data string) {
+	t.Helper()
+	if err := c.Publish(context.Background(), messaging.Message{Subject: subject, Data: []byte(data)}); err != nil {
+		t.Fatalf("publish %s: %v", subject, err)
+	}
+}
+
+// TestDeliverNewSkipsEarlierMessages: by default a new queue consumer starts at
+// new messages, as a core queue subscription would.
+func TestDeliverNewSkipsEarlierMessages(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5})
+
+	publish(t, c, "events.new", "before")
+	got, handler := collect()
+	if _, err := c.QueueSubscribe(context.Background(), "events.new", "workers", handler); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	publish(t, c, "events.new", "after")
+	expect(t, got, "after")
+	expectNothing(t, got)
+}
+
+// TestQueueConsumerResumesAfterRestart: messages published while the whole queue
+// is down are delivered when it subscribes again.
+func TestQueueConsumerResumesAfterRestart(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5})
+
+	got, handler := collect()
+	sub, err := c.QueueSubscribe(context.Background(), "events.resume", "workers", handler)
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	publish(t, c, "events.resume", "one")
+	expect(t, got, "one")
+	if err := sub.Unsubscribe(); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
+
+	publish(t, c, "events.resume", "while-down")
+	if _, err := c.QueueSubscribe(context.Background(), "events.resume", "workers", handler); err != nil {
+		t.Fatalf("resubscribe: %v", err)
+	}
+	expect(t, got, "while-down")
+	expectNothing(t, got)
+}
+
+// TestExistingConsumerKeepsDeliverPolicy: a consumer created with "all" keeps it
+// when a client configured with "new" attaches, instead of failing on the
+// unchangeable start position.
+func TestExistingConsumerKeepsDeliverPolicy(t *testing.T) {
+	url := requireNATS(t)
+	first := newTestClient(t, url, JetStreamConfig{AckWait: time.Second, MaxDeliver: 5, DeliverPolicy: "all"})
+	sub, err := first.QueueSubscribe(context.Background(), "events.keep", "workers", func(context.Context, *messaging.Message) error { return nil })
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	_ = sub.Unsubscribe()
+
+	second := connectClient(t, url, JetStreamConfig{AckWait: time.Second, MaxDeliver: 5, DeliverPolicy: "new"})
+	if _, err := second.QueueSubscribe(context.Background(), "events.keep", "workers", func(context.Context, *messaging.Message) error { return nil }); err != nil {
+		t.Fatalf("attach with a different deliverPolicy: %v", err)
+	}
+	cons, err := second.js.Consumer(context.Background(), "EVENTS", second.queueDurableName("workers", "events.keep"))
+	if err != nil {
+		t.Fatalf("consumer lookup: %v", err)
+	}
+	if p := cons.CachedInfo().Config.DeliverPolicy; p != jetstream.DeliverAllPolicy {
+		t.Fatalf("deliver policy = %v, want it kept as all", p)
+	}
+}
+
+// TestSubscribeIsCoreBroadcast: on a stream subject, every Subscribe gets every
+// message published while subscribed, and nothing published before.
+func TestSubscribeIsCoreBroadcast(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5, DeliverPolicy: "all"})
+
+	publish(t, c, "events.bcast", "before")
+	a, ha := collect()
+	b, hb := collect()
+	for _, h := range []messaging.Handler{ha, hb} {
+		if _, err := c.Subscribe(context.Background(), "events.bcast", h); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+	}
+	publish(t, c, "events.bcast", "after")
+	expect(t, a, "after")
+	expect(t, b, "after")
+	expectNothing(t, a)
+	expectNothing(t, b)
+}
+
+// TestNoStreamFallsBackToCore: a subject no stream covers is published and
+// queue-subscribed over core NATS, once each, with no JetStream timeout.
+func TestNoStreamFallsBackToCore(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5})
+
+	got, handler := collect()
+	if _, err := c.QueueSubscribe(context.Background(), "plain.fallback", "workers", handler); err != nil {
+		t.Fatalf("queue subscribe without a stream: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Publish(ctx, messaging.Message{Subject: "plain.fallback", Data: []byte("core")}); err != nil {
+		t.Fatalf("publish without a stream: %v", err)
+	}
+	expect(t, got, "core")
+	expectNothing(t, got)
+}
+
+// TestPublishUsesStreamCreatedLater: a subject that had no stream is stored in
+// a stream created afterwards, once the "no stream" answer is checked again.
+func TestPublishUsesStreamCreatedLater(t *testing.T) {
+	url := requireNATS(t)
+	purgeStream(t, url, "LATER")
+	t.Cleanup(func() { purgeStream(t, url, "LATER") })
+	c := connectClient(t, url, JetStreamConfig{})
+
+	publish(t, c, "later.x", "core")
+	if _, err := c.js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "LATER", Subjects: []string{"later.>"}}); err != nil {
+		t.Fatalf("create stream: %v", err)
+	}
+	// Age the cached answer instead of waiting noStreamRecheck.
+	c.streams.Store("later.x", streamLookup{covered: false, at: time.Now().Add(-noStreamRecheck)})
+	publish(t, c, "later.x", "stored")
+
+	s, err := c.js.Stream(context.Background(), "LATER")
+	if err != nil {
+		t.Fatalf("stream lookup: %v", err)
+	}
+	info, err := s.Info(context.Background())
+	if err != nil {
+		t.Fatalf("stream info: %v", err)
+	}
+	if info.State.Msgs != 1 {
+		t.Fatalf("stream holds %d messages, want 1 (the publish after it was created)", info.State.Msgs)
+	}
+}
+
+// TestRequireStreamRejectsUncoveredSubject: with requireStream, a subject no
+// stream covers is an error for Publish and QueueSubscribe.
+func TestRequireStreamRejectsUncoveredSubject(t *testing.T) {
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: time.Second, MaxDeliver: 5, RequireStream: true})
+
+	if _, err := c.QueueSubscribe(context.Background(), "plain.required", "workers", func(context.Context, *messaging.Message) error { return nil }); err == nil {
+		t.Fatal("queue subscribe without a stream succeeded, want an error")
+	}
+	if err := c.Publish(context.Background(), messaging.Message{Subject: "plain.required", Data: []byte("x")}); err == nil {
+		t.Fatal("publish without a stream succeeded, want an error")
+	}
+	// A covered subject still works.
+	publish(t, c, "events.required", "ok")
+}
+
+// TestCreateOnlyStream: a createOnly declaration creates a missing stream and
+// leaves an existing one unchanged; the owner's declaration updates it.
+func TestCreateOnlyStream(t *testing.T) {
+	url := requireNATS(t)
+	purgeStream(t, url, "CREATEONLY")
+	t.Cleanup(func() { purgeStream(t, url, "CREATEONLY") })
+
+	subjects := func(c *Client) []string {
+		t.Helper()
+		s, err := c.js.Stream(context.Background(), "CREATEONLY")
+		if err != nil {
+			t.Fatalf("stream lookup: %v", err)
+		}
+		return s.CachedInfo().Config.Subjects
+	}
+	spec := func(createOnly bool, subj ...string) JetStreamConfig {
+		return JetStreamConfig{Streams: []StreamSpec{{Name: "CREATEONLY", Subjects: subj, CreateOnly: createOnly}}}
+	}
+
+	consumer := connectClient(t, url, spec(true, "co.a"))
+	if got := subjects(consumer); len(got) != 1 || got[0] != "co.a" {
+		t.Fatalf("created subjects = %v, want [co.a]", got)
+	}
+
+	again := connectClient(t, url, spec(true, "co.a", "co.b"))
+	if got := subjects(again); len(got) != 1 {
+		t.Fatalf("createOnly changed an existing stream: subjects = %v", got)
+	}
+
+	owner := connectClient(t, url, spec(false, "co.a", "co.b"))
+	if got := subjects(owner); len(got) != 2 {
+		t.Fatalf("owner did not update the stream: subjects = %v", got)
+	}
+}
+
+func TestDeliverPolicyMapping(t *testing.T) {
+	for in, want := range map[string]jetstream.DeliverPolicy{
+		"":    jetstream.DeliverNewPolicy,
+		"new": jetstream.DeliverNewPolicy,
+		"all": jetstream.DeliverAllPolicy,
+	} {
+		got, err := deliverPolicy(in)
+		if err != nil || got != want {
+			t.Errorf("deliverPolicy(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if _, err := deliverPolicy("last"); err == nil {
+		t.Error(`deliverPolicy("last") succeeded, want an error`)
+	}
+	if err := (&Client{Config: Config{JetStream: JetStreamConfig{DeliverPolicy: "bogus"}}}).Connect(); err == nil {
+		t.Error("Connect with an invalid deliverPolicy succeeded, want an error")
 	}
 }
 

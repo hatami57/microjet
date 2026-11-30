@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The JetStream client keeps each method's core-NATS meaning and adds
+  durability only for subjects a stream covers**, so switching a service to it
+  changes nothing until a subject is put in a stream.
+  - **`Subscribe` is always a core-NATS subscription (breaking).** Every
+    subscriber gets every message published while it is subscribed, and a
+    handler error is only logged. It used to bind a durable consumer named
+    after the subject, which made replicas split the messages and was never
+    durable per instance anyway. **Migration:** for durable processing with
+    redelivery, call `QueueSubscribe` with the service's name as the queue (or
+    add `messaging.WithQueueGroup` to `messaging.Subscribe`). The durable
+    consumer that `Subscribe` created (named after the subject) is no longer
+    used; delete it with `nats consumer rm`.
+  - **`Publish` and `QueueSubscribe` fall back to core NATS for a subject no
+    stream covers**, logged once per subject, instead of failing. `Publish`
+    looks up whether a stream covers the subject (a "no stream" answer is
+    rechecked after 30 s), because a JetStream publish with a core subscriber
+    on the subject would time out and a retry over core NATS would deliver
+    twice.
+
+### Added
+
+- **`[messaging.jetstream] deliverPolicy`** (breaking default): where a queue
+  consumer starts when it is first created, `"new"` (default, as a core queue
+  subscription would) or `"all"`. An existing consumer keeps the start it was
+  created with, so changing the setting never fails on, replays or skips for an
+  existing consumer. **Migration:** before, every new consumer started from the
+  beginning of the stream; set `deliverPolicy = "all"` to keep that.
+- **`[messaging.jetstream] requireStream`**: makes `Publish` and
+  `QueueSubscribe` fail for a subject no stream covers, instead of falling back
+  to core NATS.
+- **`createOnly` on `[[messaging.jetstream.streams]]`**: creates the stream if
+  it is missing and otherwise leaves it unchanged. For a service that consumes
+  a stream another service owns: it needs the owner's stream name, storage and
+  retention, but only the subjects it consumes.
+
+### Fixed
+
+- **JetStream `QueueSubscribe` names its durable consumer after the queue and
+  the subject.** It used the queue alone, so one queue on several subjects
+  shared a single consumer: each subscription changed that consumer's filter to
+  its own subject, only the last subject was consumed, and its messages went to
+  any handler in the queue. The durable is now `<queue>_<subject>` (sanitized,
+  with `durablePrefix` applied). A durable created under the old name is no
+  longer used; delete it with `nats consumer rm` once nothing reads from it.
+
 ## [0.45.0] - 2026-11-30
 
 ### Changed

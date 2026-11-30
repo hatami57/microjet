@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
@@ -14,36 +15,86 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Subscribe binds a durable consumer to subject and invokes handler for each
-// message. The durable name is derived from the subject (prefixed by
-// DurablePrefix), so a restart resumes where it left off. A nil handler return
-// acks the message; an error naks it for redelivery, and after MaxDeliver
-// attempts the message is terminated (and copied to DeadLetterSubject if set).
+// Subscribe registers a core-NATS subscription on subject, as the core NATS
+// driver does: every subscriber gets every message published while it is
+// subscribed, whether or not a stream covers the subject, and a handler error is
+// only logged. It is never durable; use QueueSubscribe for durable processing.
 func (c *Client) Subscribe(ctx context.Context, subject string, handler messaging.Handler) (messaging.Subscription, error) {
-	return c.consume(ctx, subject, c.durableName(subject), handler)
+	sub, err := c.conn.Subscribe(subject, c.messageCallback(ctx, handler))
+	if err != nil {
+		return nil, err
+	}
+	return &natsSubscription{sub: sub}, nil
 }
 
-// QueueSubscribe binds a shared durable consumer named after queue, so replicas
-// using the same queue load-balance the subject between them — the durable
-// equivalent of a core-NATS queue group.
+// QueueSubscribe gives one member of queue each message on subject, as a
+// core-NATS queue group does.
+//
+// When a stream covers the subject, the members share a durable consumer named
+// after queue and subject, so messages published while the whole queue is down
+// are delivered when a member returns. A nil handler return acks the message; an
+// error naks it for redelivery, and after MaxDeliver attempts the message is
+// terminated (and copied to DeadLetterSubject if set). When no stream covers the
+// subject it is a core-NATS queue subscription (logged once), unless
+// RequireStream is set, in which case it fails.
+//
+// The subject is part of the consumer name because a core-NATS queue group is
+// scoped to its subject, so one service may use the same queue for several
+// subjects. A durable consumer has a single filter: naming it after the queue
+// alone would make each subscription update that one consumer's filter to its
+// own subject, leaving only the last subject consumed and its messages spread
+// across every handler in the queue.
 func (c *Client) QueueSubscribe(ctx context.Context, subject, queue string, handler messaging.Handler) (messaging.Subscription, error) {
-	return c.consume(ctx, subject, c.durableName(queue), handler)
-}
-
-func (c *Client) consume(ctx context.Context, subject, durable string, handler messaging.Handler) (messaging.Subscription, error) {
 	stream, err := c.js.StreamNameBySubject(ctx, subject)
 	if err != nil {
-		return nil, errorx.NewInternalError("jetstream", "no stream bound to subject; declare it under [messaging.jetstream.streams]", "subject", subject).WithInner(err)
+		if !noStream(err) {
+			return nil, errorx.NewInternalError("jetstream", "looking up the stream for subject failed", "subject", subject).WithInner(err)
+		}
+		if c.Config.JetStream.RequireStream {
+			return nil, errorx.NewInternalError("jetstream",
+				"no stream covers subject and requireStream is set; declare it under [messaging.jetstream.streams]",
+				"subject", subject).WithInner(err)
+		}
+		c.logNoStream("queue subscribe", subject)
+		sub, err := c.conn.QueueSubscribe(subject, queue, c.messageCallback(ctx, handler))
+		if err != nil {
+			return nil, err
+		}
+		return &natsSubscription{sub: sub}, nil
 	}
+	return c.consume(ctx, stream, subject, c.queueDurableName(queue, subject), handler)
+}
 
-	cons, err := c.js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+// noStream reports whether err from a stream lookup means no stream covers the
+// subject, including when JetStream is not enabled at all.
+func noStream(err error) bool {
+	return errors.Is(err, jetstream.ErrStreamNotFound) ||
+		errors.Is(err, jetstream.ErrJetStreamNotEnabled) ||
+		errors.Is(err, jetstream.ErrJetStreamNotEnabledForAccount)
+}
+
+func (c *Client) consume(ctx context.Context, stream, subject, durable string, handler messaging.Handler) (messaging.Subscription, error) {
+	cfg := jetstream.ConsumerConfig{
 		Durable:       durable,
 		FilterSubject: subject,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       c.Config.JetStream.AckWait,
 		MaxDeliver:    c.Config.JetStream.MaxDeliver,
 		MaxAckPending: c.Config.JetStream.MaxAckPending,
-	})
+		DeliverPolicy: c.deliver,
+	}
+	// The start position applies only on creation, and JetStream refuses to
+	// change it on an existing consumer, so an existing consumer keeps its own.
+	existing, err := c.js.Consumer(ctx, stream, durable)
+	switch {
+	case err == nil:
+		ec := existing.CachedInfo().Config
+		cfg.DeliverPolicy, cfg.OptStartSeq, cfg.OptStartTime = ec.DeliverPolicy, ec.OptStartSeq, ec.OptStartTime
+	case !errors.Is(err, jetstream.ErrConsumerNotFound):
+		return nil, errorx.NewInternalError("jetstream", "looking up consumer failed", "durable", durable, "stream", stream).WithInner(err)
+	}
+
+	cons, err := c.js.CreateOrUpdateConsumer(ctx, stream, cfg)
 	if err != nil {
 		return nil, errorx.NewInternalError("jetstream", "create consumer failed", "durable", durable, "stream", stream).WithInner(err)
 	}
@@ -59,6 +110,42 @@ func (c *Client) consume(ctx context.Context, subject, durable string, handler m
 	c.mu.Unlock()
 	c.logger.Info("subscribed", "subject", subject, "durable", durable, "stream", stream)
 	return sub, nil
+}
+
+// messageCallback adapts handler to a core-NATS subscription, as the core NATS
+// driver does: the handler context carries the trace context and correlation id
+// from the headers, and a handler error is logged, since core NATS has no
+// redelivery.
+func (c *Client) messageCallback(ctx context.Context, handler messaging.Handler) nats.MsgHandler {
+	return func(m *nats.Msg) {
+		msg := &messaging.Message{
+			Subject: m.Subject,
+			Data:    m.Data,
+			Headers: fromNATSHeader(m.Header),
+		}
+		hctx := messaging.ExtractContext(ctx, msg.Headers)
+		hctx, span := otel.Tracer(tracerName).Start(hctx, m.Subject+" receive",
+			trace.WithSpanKind(trace.SpanKindConsumer), spanAttrs(m.Subject))
+		defer span.End()
+		if err := handler(hctx, msg); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			c.logger.Error("message handler failed", "subject", m.Subject, "error", err)
+		}
+	}
+}
+
+// deliverPolicy maps the deliverPolicy config value to a jetstream.DeliverPolicy.
+// Empty means "new".
+func deliverPolicy(s string) (jetstream.DeliverPolicy, error) {
+	switch s {
+	case "", "new":
+		return jetstream.DeliverNewPolicy, nil
+	case "all":
+		return jetstream.DeliverAllPolicy, nil
+	default:
+		return 0, errorx.NewInternalError("jetstream", `messaging.jetstream.deliverPolicy must be "new" or "all"`, "deliverPolicy", s)
+	}
 }
 
 // handleMessage runs the handler and acknowledges the message according to the
@@ -142,6 +229,12 @@ func (c *Client) durableName(base string) string {
 		name = sanitizeDurable(p) + "_" + name
 	}
 	return name
+}
+
+// queueDurableName names the durable consumer shared by the members of queue on
+// subject: queue and subject joined by '_', with DurablePrefix applied.
+func (c *Client) queueDurableName(queue, subject string) string {
+	return c.durableName(queue + "_" + subject)
 }
 
 var durableReplacer = strings.NewReplacer(".", "_", "*", "_", ">", "_", "/", "_", "\\", "_", " ", "_", "\t", "_")

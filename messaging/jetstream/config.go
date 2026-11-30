@@ -33,8 +33,21 @@ type JetStreamConfig struct {
 	// MaxDeliver. A JetStream stream listening on this subject makes the DLQ
 	// durable; otherwise it is a best-effort core-NATS publish.
 	DeadLetterSubject string `mapstructure:"deadLetterSubject"`
-	// Streams are ensured (created or updated) on connect. Leave empty when
-	// streams are provisioned out of band.
+	// DeliverPolicy is where a queue consumer starts when it is first created:
+	// "new" (default) delivers only messages published from then on, as a
+	// core-NATS queue subscription would; "all" delivers every message still in
+	// the stream. It applies only when the consumer is created. An existing
+	// consumer keeps the start it was created with, so changing this never
+	// replays or skips messages for a consumer that already exists.
+	DeliverPolicy string `mapstructure:"deliverPolicy"`
+	// RequireStream makes Publish and QueueSubscribe fail for a subject that no
+	// stream covers, instead of falling back to core NATS. Use it in a service
+	// whose published and queue-subscribed subjects must all be durable, so a
+	// missing or misnamed stream stops it at startup rather than silently losing
+	// durability.
+	RequireStream bool `mapstructure:"requireStream"`
+	// Streams are ensured on connect. Leave empty when streams are provisioned
+	// out of band.
 	Streams []StreamSpec `mapstructure:"streams"`
 }
 
@@ -48,4 +61,12 @@ type StreamSpec struct {
 	// Storage is "file" (default) or "memory".
 	Storage string        `mapstructure:"storage"`
 	MaxAge  time.Duration `mapstructure:"maxAge"`
+	// CreateOnly creates the stream when it is missing and otherwise leaves it
+	// unchanged. Set it in services that consume a stream another service owns:
+	// whichever starts first creates the stream, and only the owner's
+	// declaration (CreateOnly false: created or updated) changes it afterwards.
+	// A consumer's declaration needs the owner's stream name, storage and
+	// retention, but only the subjects it consumes; the owner's update adds the
+	// rest.
+	CreateOnly bool `mapstructure:"createOnly"`
 }

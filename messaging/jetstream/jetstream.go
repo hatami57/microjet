@@ -1,12 +1,23 @@
 // Package jetstream provides a NATS JetStream implementation of the
-// messaging.Client broker interface. Unlike the core NATS driver — which is
-// fire-and-forget and drops messages while a consumer is down — JetStream
-// persists published messages to a stream and delivers them to durable
-// consumers with explicit acks, redelivery, and dead-lettering, giving the
-// outbox at-least-once delivery end to end (broker and consumer).
+// messaging.Client broker interface. Each method keeps the meaning it has in the
+// core NATS driver and adds durability only for subjects a stream covers:
 //
-// It is a drop-in messaging.Client: install it with messaging.Module and the
-// existing messaging.Subscribe helper and outbox relay work unchanged.
+//   - Publish stores the message in the stream covering its subject and waits
+//     for the server's ack. With no such stream it is a core-NATS publish.
+//   - QueueSubscribe gives one member of the queue each message on the subject,
+//     as a core queue group does. On a stream subject the members share a
+//     durable consumer, so messages published while the whole queue is down are
+//     delivered when it returns, and a handler error makes the message
+//     redelivered (then terminated and dead-lettered after MaxDeliver). With no
+//     stream it is a core-NATS queue subscription.
+//   - Subscribe is always a core-NATS subscription: every subscriber gets every
+//     message published while it is subscribed, and nothing is durable.
+//   - Request, Respond and QueueRespond use core NATS; JetStream has no
+//     request-reply.
+//
+// So the driver is a drop-in messaging.Client: switching to it changes nothing
+// until a subject is put in a stream. Set RequireStream to make an uncovered
+// subject an error instead of a core-NATS fallback.
 package jetstream
 
 import (
@@ -40,19 +51,25 @@ var (
 	_ core.Closer          = (*Client)(nil)
 )
 
-// Client is the JetStream-backed implementation of messaging.Client. Publish
-// persists to a stream (waiting for the server ack); Subscribe binds a durable
-// consumer with explicit acks. Request/Respond use core NATS over the same
-// connection, since JetStream has no request-reply.
+// Client is the JetStream-backed implementation of messaging.Client; the package
+// documentation describes what each method does on a stream subject and
+// without one.
 type Client struct {
 	Config Config
 	logger *slog.Logger
 	conn   *nats.Conn
 	js     jetstream.JetStream
 	opts   []nats.Option
+	// deliver is Config.JetStream.DeliverPolicy, parsed in Connect.
+	deliver jetstream.DeliverPolicy
 
 	mu   sync.Mutex
 	subs []*jsSubscription
+	// noStreamLogged records the subjects already logged as falling back to
+	// core NATS, so each is logged once per kind (publish, queue subscribe).
+	noStreamLogged sync.Map
+	// streams caches, per subject, whether a stream covers it (streamLookup).
+	streams sync.Map
 }
 
 // New returns a Client ready to be handed to messaging.Module, which wires the
@@ -103,6 +120,7 @@ func (c *Client) ReadConfig(l configx.Reader) error {
 	l.SetDefault("messaging.jetstream.ackWait", "30s")
 	l.SetDefault("messaging.jetstream.maxDeliver", 5)
 	l.SetDefault("messaging.jetstream.maxAckPending", 1000)
+	l.SetDefault("messaging.jetstream.deliverPolicy", "new")
 	return l.Read("messaging", &c.Config)
 }
 
@@ -111,6 +129,11 @@ func (c *Client) ReadConfig(l configx.Reader) error {
 // connection name) go before the options passed to New, so options set in code
 // override the config.
 func (c *Client) Connect() error {
+	deliver, err := deliverPolicy(c.Config.JetStream.DeliverPolicy)
+	if err != nil {
+		return err
+	}
+	c.deliver = deliver
 	opts, err := c.connectOptions()
 	if err != nil {
 		return err
@@ -185,9 +208,13 @@ func spanAttrs(subject string) trace.SpanStartOption {
 	)
 }
 
-// Publish persists msg to its stream, waiting for the server's PubAck so a nil
-// return means the message is durably stored. The trace context and correlation
-// id on ctx are injected into the headers so consumers continue the trace.
+// Publish stores msg in the stream covering its subject, waiting for the
+// server's PubAck so a nil return means the message is durably stored. When no
+// stream covers the subject it is published over core NATS instead (logged once
+// per subject), unless RequireStream is set, in which case it fails. A stream
+// created later is used within noStreamRecheck. The trace
+// context and correlation id on ctx are injected into the headers so consumers
+// continue the trace.
 func (c *Client) Publish(ctx context.Context, msg messaging.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -197,16 +224,81 @@ func (c *Client) Publish(ctx context.Context, msg messaging.Message) error {
 	defer span.End()
 	msg.Headers = messaging.InjectContext(ctx, msg.Headers)
 
-	_, err := c.js.PublishMsg(ctx, &nats.Msg{
+	nmsg := &nats.Msg{
 		Subject: msg.Subject,
 		Data:    msg.Data,
 		Header:  toNATSHeader(msg.Headers),
-	})
+	}
+	err := c.publish(ctx, nmsg)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return errorx.NewInternalError("jetstream", "publish failed", "subject", msg.Subject).WithInner(err)
 	}
 	return nil
+}
+
+// publish sends m to the stream covering its subject, or over core NATS when
+// none does. Whether a stream covers the subject is looked up first rather than
+// learned from a failed JetStream publish: a JetStream publish is a request, so
+// with a core subscriber on the subject it reaches that subscriber, gets no
+// reply and times out, and a core publish after it would deliver the message
+// twice.
+func (c *Client) publish(ctx context.Context, m *nats.Msg) error {
+	if !c.Config.JetStream.RequireStream {
+		covered, err := c.streamCovers(ctx, m.Subject)
+		if err != nil {
+			return err
+		}
+		if !covered {
+			c.logNoStream("publish", m.Subject)
+			return c.conn.PublishMsg(m)
+		}
+	}
+	_, err := c.js.PublishMsg(ctx, m)
+	if err != nil {
+		// The stream may have been deleted or changed; look it up again next time.
+		c.streams.Delete(m.Subject)
+	}
+	return err
+}
+
+// noStreamRecheck is how long a "no stream covers this subject" answer is
+// reused before Publish looks again, so a stream created later is picked up.
+const noStreamRecheck = 30 * time.Second
+
+// streamLookup is a cached answer to whether a stream covers a subject.
+type streamLookup struct {
+	covered bool
+	at      time.Time
+}
+
+// streamCovers reports whether a stream covers subject. A positive answer is
+// reused until a JetStream publish on the subject fails; a negative one for
+// noStreamRecheck.
+func (c *Client) streamCovers(ctx context.Context, subject string) (bool, error) {
+	if v, ok := c.streams.Load(subject); ok {
+		l := v.(streamLookup)
+		if l.covered || time.Since(l.at) < noStreamRecheck {
+			return l.covered, nil
+		}
+	}
+	_, err := c.js.StreamNameBySubject(ctx, subject)
+	if err != nil && !noStream(err) {
+		return false, err
+	}
+	covered := err == nil
+	c.streams.Store(subject, streamLookup{covered: covered, at: time.Now()})
+	return covered, nil
+}
+
+// logNoStream logs, once per kind and subject, that subject falls back to core
+// NATS because no stream covers it.
+func (c *Client) logNoStream(kind, subject string) {
+	if _, seen := c.noStreamLogged.LoadOrStore(kind+" "+subject, struct{}{}); seen {
+		return
+	}
+	c.logger.Warn("jetstream: no stream covers subject, using core NATS (not durable)",
+		"operation", kind, "subject", subject)
 }
 
 // Request sends req and waits for a single reply over core NATS (JetStream has

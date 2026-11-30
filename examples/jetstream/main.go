@@ -8,7 +8,10 @@
 // Because jetstream.Client implements messaging.Client, it is a drop-in for the
 // core NATS driver: the same messaging.Subscribe / messaging.Of(app).Publish
 // APIs work unchanged, and installing it under an outbox upgrades that to
-// at-least-once end to end.
+// at-least-once end to end. Durable delivery comes from a queue group
+// (messaging.WithQueueGroup) on a subject a stream covers; a subscription
+// without a queue group is a plain core-NATS subscription, as with the core
+// driver.
 //
 // Needs a JetStream-enabled NATS server (config.toml points at
 // nats://localhost:4222):
@@ -69,6 +72,8 @@ func main() {
 			app.Logger.Info("processed order", "orderID", e.OrderID, "total", e.Total)
 			return nil
 		}),
+		// The queue group makes this a durable consumer shared by every replica.
+		messaging.WithQueueGroup("order-workers"),
 	))
 
 	// Publish a durable event every couple of seconds. Publish blocks until the
