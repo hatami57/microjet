@@ -84,6 +84,19 @@ func (c *Client) defaultOptions() []nats.Option {
 	}
 }
 
+// connectOptions returns the nats.Connect options: TLS from Config.TLS, the
+// connection name from Config.Source when set, then the options passed to New.
+func (c *Client) connectOptions() ([]nats.Option, error) {
+	opts, err := c.Config.TLS.options()
+	if err != nil {
+		return nil, err
+	}
+	if c.Config.Source != "" {
+		opts = append(opts, nats.Name(c.Config.Source))
+	}
+	return append(opts, c.opts...), nil
+}
+
 // ReadConfig implements configx.Configurable, reading [messaging] and its
 // [messaging.jetstream] sub-table with the standard defaults.
 func (c *Client) ReadConfig(l configx.Reader) error {
@@ -94,14 +107,15 @@ func (c *Client) ReadConfig(l configx.Reader) error {
 }
 
 // Connect dials NATS, opens the JetStream context, and ensures the configured
-// streams. Call after config is loaded. TLS options from Config.TLS go before
-// the options passed to New, so options set in code override the config.
+// streams. Call after config is loaded. Options from the config (TLS,
+// connection name) go before the options passed to New, so options set in code
+// override the config.
 func (c *Client) Connect() error {
-	tlsOpts, err := c.Config.TLS.options()
+	opts, err := c.connectOptions()
 	if err != nil {
 		return err
 	}
-	conn, err := nats.Connect(c.Config.URL, append(tlsOpts, c.opts...)...)
+	conn, err := nats.Connect(c.Config.URL, opts...)
 	if err != nil {
 		return errorx.NewInternalError("jetstream", "failed to connect to NATS", "url", c.Config.URL).WithInner(err)
 	}

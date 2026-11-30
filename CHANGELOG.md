@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`[messaging] source` is now the NATS connection name.** Both the NATS and
+  JetStream clients send it as the connection name, so the server's monitoring
+  (`/connz`) and logs show which service owns each connection. The JetStream
+  config now reads `source` too. An empty `source` leaves the name unset, and
+  `nats.Name(...)` passed to `New` still overrides it.
+
 ## [0.44.0] - 2026-11-30
 
 ### Added

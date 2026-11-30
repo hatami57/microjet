@@ -253,7 +253,7 @@ sslMode = "disable"
 
 [messaging]
 url = "nats://localhost:4222"
-source = "my-service"
+source = "my-service"   # also the NATS connection name (seen in /connz)
 version = 1
 
 # Optional TLS (core NATS and JetStream). Any field turns TLS on, as does a

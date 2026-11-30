@@ -6,7 +6,10 @@ import "time"
 // section (URL) plus the [messaging.jetstream] sub-table. It mirrors how the
 // core NATS driver reads [messaging], so switching drivers keeps the same URL.
 type Config struct {
-	URL       string          `mapstructure:"url"`
+	URL string `mapstructure:"url"`
+	// Source names the service; it is sent to the server as the connection
+	// name, shown in monitoring (/connz) and server logs.
+	Source    string          `mapstructure:"source"`
 	JetStream JetStreamConfig `mapstructure:"jetstream"`
 	// TLS is the [messaging.tls] sub-table, shared with the core NATS driver.
 	TLS TLSConfig `mapstructure:"tls"`
