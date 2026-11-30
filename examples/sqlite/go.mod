@@ -4,11 +4,11 @@ go 1.26.2
 
 require (
 	github.com/gin-gonic/gin v1.12.0
-	github.com/hatami57/microjet/core v0.43.0
-	github.com/hatami57/microjet/gormx v0.43.0
-	github.com/hatami57/microjet/gormx/sqlite v0.43.0
-	github.com/hatami57/microjet/host v0.43.0
-	github.com/hatami57/microjet/httpx v0.43.0
+	github.com/hatami57/microjet/core v0.44.0
+	github.com/hatami57/microjet/gormx v0.44.0
+	github.com/hatami57/microjet/gormx/sqlite v0.44.0
+	github.com/hatami57/microjet/host v0.44.0
+	github.com/hatami57/microjet/httpx v0.44.0
 )
 
 require (
