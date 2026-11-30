@@ -8,6 +8,8 @@ import "time"
 type Config struct {
 	URL       string          `mapstructure:"url"`
 	JetStream JetStreamConfig `mapstructure:"jetstream"`
+	// TLS is the [messaging.tls] sub-table, shared with the core NATS driver.
+	TLS TLSConfig `mapstructure:"tls"`
 }
 
 // JetStreamConfig is the [messaging.jetstream] sub-table: the durable-consumer

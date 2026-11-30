@@ -94,9 +94,14 @@ func (c *Client) ReadConfig(l configx.Reader) error {
 }
 
 // Connect dials NATS, opens the JetStream context, and ensures the configured
-// streams. Call after config is loaded.
+// streams. Call after config is loaded. TLS options from Config.TLS go before
+// the options passed to New, so options set in code override the config.
 func (c *Client) Connect() error {
-	conn, err := nats.Connect(c.Config.URL, c.opts...)
+	tlsOpts, err := c.Config.TLS.options()
+	if err != nil {
+		return err
+	}
+	conn, err := nats.Connect(c.Config.URL, append(tlsOpts, c.opts...)...)
 	if err != nil {
 		return errorx.NewInternalError("jetstream", "failed to connect to NATS", "url", c.Config.URL).WithInner(err)
 	}
@@ -114,7 +119,7 @@ func (c *Client) Connect() error {
 		conn.Close()
 		return err
 	}
-	c.logger.Info("connected to NATS JetStream", "url", c.Config.URL)
+	c.logger.Info("connected to NATS JetStream", "url", c.Config.URL, "tls", conn.TLSRequired() || c.Config.TLS.enabled())
 	return nil
 }
 

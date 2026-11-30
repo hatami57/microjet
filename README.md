@@ -256,6 +256,14 @@ url = "nats://localhost:4222"
 source = "my-service"
 version = 1
 
+# Optional TLS (core NATS and JetStream). Any field turns TLS on, as does a
+# tls:// URL. A server with a public-CA certificate needs only the tls:// URL.
+# [messaging.tls]
+# caFile = "/etc/nats/ca.pem"        # private CA that signed the server cert
+# certFile = "/etc/nats/client.crt"  # client cert for mutual TLS (needs keyFile)
+# keyFile = "/etc/nats/client.key"
+# handshakeFirst = false             # only if the server sets handshake_first
+
 [aws]
 accessKey = "your-access-key"
 secretKey = "your-secret-key"

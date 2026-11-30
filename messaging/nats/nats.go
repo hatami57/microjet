@@ -89,13 +89,18 @@ func (c *Client) ReadConfig(l configx.Reader) error {
 }
 
 // Connect dials the NATS broker using the loaded config. Call this after
-// core.LoadAll has populated Config.
+// core.LoadAll has populated Config. TLS options from Config.TLS go before the
+// options passed to New, so options set in code override the config.
 func (c *Client) Connect() error {
-	conn, err := nats.Connect(c.Config.URL, c.opts...)
+	tlsOpts, err := c.Config.TLS.options()
+	if err != nil {
+		return err
+	}
+	conn, err := nats.Connect(c.Config.URL, append(tlsOpts, c.opts...)...)
 	if err != nil {
 		return errorx.NewInternalError("nats", "failed to connect to NATS", "url", c.Config.URL).WithInner(err)
 	}
-	c.logger.Info("connected to NATS", "url", c.Config.URL)
+	c.logger.Info("connected to NATS", "url", c.Config.URL, "tls", conn.TLSRequired() || c.Config.TLS.enabled())
 	c.conn = conn
 	return nil
 }

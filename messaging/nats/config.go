@@ -6,4 +6,6 @@ type Config struct {
 	URL     string `mapstructure:"url"`
 	Source  string `mapstructure:"source"`
 	Version int    `mapstructure:"version"`
+	// TLS is the [messaging.tls] sub-table: CA, client certificate and key.
+	TLS TLSConfig `mapstructure:"tls"`
 }

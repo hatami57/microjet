@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`[messaging.tls]` configures TLS for the NATS and JetStream clients.**
+  `caFile` trusts a private CA, `certFile` and `keyFile` present a client
+  certificate for mutual TLS, and `handshakeFirst` supports servers set to
+  `handshake_first`. Setting only one of `certFile`/`keyFile` fails at startup
+  instead of connecting without the client certificate. Options passed to
+  `New` still override the config.
+
 ## [0.43.0] - 2026-11-25
 
 ### Added
