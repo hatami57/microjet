@@ -8,8 +8,8 @@
 //     as a core queue group does. On a stream subject the members share a
 //     durable consumer, so messages published while the whole queue is down are
 //     delivered when it returns, and a handler error makes the message
-//     redelivered (then terminated and dead-lettered after MaxDeliver). With no
-//     stream it is a core-NATS queue subscription.
+//     redelivered, after NakBackoff when set (then terminated and dead-lettered
+//     after MaxDeliver). With no stream it is a core-NATS queue subscription.
 //   - Subscribe is always a core-NATS subscription: every subscriber gets every
 //     message published while it is subscribed, and nothing is durable.
 //   - Request, Respond and QueueRespond use core NATS; JetStream has no
@@ -134,6 +134,11 @@ func (c *Client) Connect() error {
 		return err
 	}
 	c.deliver = deliver
+	for _, d := range c.Config.JetStream.NakBackoff {
+		if d < 0 {
+			return errorx.NewInternalError("jetstream", "messaging.jetstream.nakBackoff values must not be negative", "value", d.String())
+		}
+	}
 	opts, err := c.connectOptions()
 	if err != nil {
 		return err

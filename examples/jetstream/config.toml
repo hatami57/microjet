@@ -24,6 +24,9 @@ ackWait = "2s"
 # Delivery attempts before a message is terminated and sent to the dead-letter
 # subject.
 maxDeliver = 5
+# Wait before redelivering a message whose handler returned an error: before
+# attempt 2, 3, ...; the last value repeats. Leave out to redeliver at once.
+nakBackoff = ["1s", "5s", "30s", "2m"]
 deadLetterSubject = "dlq.orders"
 
 # Streams are ensured (created or updated) on connect. Leave this out when the

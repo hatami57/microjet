@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hatami57/microjet/core/errorx"
 	"github.com/hatami57/microjet/messaging"
@@ -186,10 +187,35 @@ func (c *Client) nakOrTerminate(ctx context.Context, m jetstream.Msg, msg *messa
 		}
 		return
 	}
-	c.logger.Warn("jetstream: handler failed, will redeliver", "subject", m.Subject(), "error", cause)
-	if err := m.Nak(); err != nil {
+	delay := c.nakDelay(deliveryCount(m))
+	c.logger.Warn("jetstream: handler failed, will redeliver", "subject", m.Subject(), "delay", delay, "error", cause)
+	var err error
+	if delay > 0 {
+		err = m.NakWithDelay(delay)
+	} else {
+		err = m.Nak()
+	}
+	if err != nil {
 		c.logger.Error("jetstream: nak failed", "subject", m.Subject(), "error", err)
 	}
+}
+
+// nakDelay returns how long to wait before redelivering a message whose
+// delivered-th attempt failed: NakBackoff[delivered-1], the last value for any
+// later attempt, or 0 when NakBackoff is empty.
+func (c *Client) nakDelay(delivered int) time.Duration {
+	b := c.Config.JetStream.NakBackoff
+	if len(b) == 0 {
+		return 0
+	}
+	i := delivered - 1
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(b) {
+		i = len(b) - 1
+	}
+	return b[i]
 }
 
 // deadLetter publishes msg to the configured dead-letter subject (a no-op when

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hatami57/microjet/core/configx"
 	"github.com/hatami57/microjet/messaging"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -153,6 +154,92 @@ func TestRedeliveryThenSuccess(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("handler never succeeded after redelivery; attempts=%d", attempts.Load())
+	}
+}
+
+// TestNakBackoffDelaysRedelivery: a failed message comes back after the
+// configured delay, not immediately and not after AckWait.
+func TestNakBackoffDelaysRedelivery(t *testing.T) {
+	const delay = 400 * time.Millisecond
+	c := newTestClient(t, requireNATS(t), JetStreamConfig{AckWait: 5 * time.Second, MaxDeliver: 5, NakBackoff: []time.Duration{delay}})
+
+	attempts := make(chan time.Time, 5)
+	var n atomic.Int32
+	if _, err := c.QueueSubscribe(context.Background(), "events.backoff", "workers", func(_ context.Context, _ *messaging.Message) error {
+		attempts <- time.Now()
+		if n.Add(1) == 1 {
+			return context.DeadlineExceeded // fail the first attempt only
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	publish(t, c, "events.backoff", "x")
+
+	var first, second time.Time
+	for i, at := range []*time.Time{&first, &second} {
+		select {
+		case *at = <-attempts:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("attempt %d never arrived", i+1)
+		}
+	}
+	if gap := second.Sub(first); gap < delay-50*time.Millisecond || gap > 3*time.Second {
+		t.Fatalf("redelivered after %v, want about %v", gap, delay)
+	}
+}
+
+func TestNakDelaySchedule(t *testing.T) {
+	c := &Client{Config: Config{JetStream: JetStreamConfig{NakBackoff: []time.Duration{time.Second, 5 * time.Second}}}}
+	for delivered, want := range map[int]time.Duration{
+		0: time.Second, // no metadata
+		1: time.Second, // before the second attempt
+		2: 5 * time.Second,
+		3: 5 * time.Second, // the last value repeats
+		9: 5 * time.Second,
+	} {
+		if got := c.nakDelay(delivered); got != want {
+			t.Errorf("nakDelay(%d) = %v, want %v", delivered, got, want)
+		}
+	}
+	if got := (&Client{}).nakDelay(1); got != 0 {
+		t.Errorf("nakDelay without a backoff = %v, want 0", got)
+	}
+}
+
+// TestNakBackoffFromConfig: a TOML list and a comma-separated env-style string
+// both decode into durations.
+func TestNakBackoffFromConfig(t *testing.T) {
+	want := []time.Duration{time.Second, 5 * time.Second, 30 * time.Second}
+	for name, value := range map[string]any{
+		"list":   []any{"1s", "5s", "30s"},
+		"string": "1s,5s,30s",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := New()
+			reader := configx.NewMapReader(map[string]any{
+				"messaging": map[string]any{"jetstream": map[string]any{"nakBackoff": value}},
+			})
+			if err := c.ReadConfig(reader); err != nil {
+				t.Fatalf("ReadConfig: %v", err)
+			}
+			got := c.Config.JetStream.NakBackoff
+			if len(got) != len(want) {
+				t.Fatalf("nakBackoff = %v, want %v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("nakBackoff = %v, want %v", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectRejectsNegativeNakBackoff(t *testing.T) {
+	c := &Client{Config: Config{JetStream: JetStreamConfig{NakBackoff: []time.Duration{time.Second, -time.Second}}}}
+	if err := c.Connect(); err == nil {
+		t.Fatal("Connect with a negative nakBackoff succeeded, want an error")
 	}
 }
 

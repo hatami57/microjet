@@ -27,6 +27,16 @@ type JetStreamConfig struct {
 	// MaxDeliver is the number of delivery attempts before a message is
 	// terminated (and sent to DeadLetterSubject when set). 0 means unlimited.
 	MaxDeliver int `mapstructure:"maxDeliver"`
+	// NakBackoff is how long the server waits before redelivering a message
+	// whose handler returned an error: the first value before the second
+	// attempt, the next before the third, and so on, with the last value
+	// repeated for any later attempt. Empty redelivers immediately. The sum up
+	// to MaxDeliver is how long a failing message is retried before it is
+	// terminated, so it should stay well under the stream's MaxAge.
+	//
+	// It applies only to handler errors. A handler that never returns (or a
+	// crash) is redelivered after AckWait instead.
+	NakBackoff []time.Duration `mapstructure:"nakBackoff"`
 	// MaxAckPending caps the number of un-acked messages in flight per consumer.
 	MaxAckPending int `mapstructure:"maxAckPending"`
 	// DeadLetterSubject, when set, receives a copy of any message that exhausts

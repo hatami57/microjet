@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`[messaging.jetstream] nakBackoff`**: how long the server waits before
+  redelivering a message whose handler returned an error, e.g.
+  `["1s", "5s", "30s", "2m"]`: the first value before the second attempt, the next
+  before the third, the last repeated. Before, a failed message came back at once, so
+  all `maxDeliver` attempts could run within milliseconds and fail on a problem that
+  clears in seconds (a row not committed yet, a database restart). The message waits
+  on the server, so other messages keep flowing and nothing is lost if the service
+  stops. Empty (the default) keeps the immediate redelivery. A comma-separated string
+  (`APP_MESSAGING_JETSTREAM_NAKBACKOFF=1s,5s`) works too; a negative value fails
+  `Connect`. It covers handler errors only: a hung or crashed handler is still
+  redelivered after `ackWait`.
+
 ## [0.46.0] - 2026-11-30
 
 ### Changed
