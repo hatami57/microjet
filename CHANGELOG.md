@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **NATS and JetStream no longer log the broker password.** `Connect` logged
+  `[messaging] url` as is, and the same URL went into the error returned when
+  the connection failed, so `nats://user:password@host` put the password in the
+  logs. Both now show `nats://user:[REDACTED]@host`. A URL with a user and no
+  password carries a token in NATS, so that part is hidden entirely
+  (`nats://[REDACTED]@host`). This covers comma-separated server lists too. The
+  real URL is still what `nats.Connect` receives.
+
 ## [0.47.0] - 2026-11-30
 
 ### Added

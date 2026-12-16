@@ -99,9 +99,9 @@ func (c *Client) Connect() error {
 	}
 	conn, err := nats.Connect(c.Config.URL, opts...)
 	if err != nil {
-		return errorx.NewInternalError("nats", "failed to connect to NATS", "url", c.Config.URL).WithInner(err)
+		return errorx.NewInternalError("nats", "failed to connect to NATS", "url", redactURL(c.Config.URL)).WithInner(err)
 	}
-	c.logger.Info("connected to NATS", "url", c.Config.URL, "tls", conn.TLSRequired() || c.Config.TLS.enabled())
+	c.logger.Info("connected to NATS", "url", redactURL(c.Config.URL), "tls", conn.TLSRequired() || c.Config.TLS.enabled())
 	c.conn = conn
 	return nil
 }

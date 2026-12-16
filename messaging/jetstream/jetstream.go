@@ -145,7 +145,7 @@ func (c *Client) Connect() error {
 	}
 	conn, err := nats.Connect(c.Config.URL, opts...)
 	if err != nil {
-		return errorx.NewInternalError("jetstream", "failed to connect to NATS", "url", c.Config.URL).WithInner(err)
+		return errorx.NewInternalError("jetstream", "failed to connect to NATS", "url", redactURL(c.Config.URL)).WithInner(err)
 	}
 	js, err := jetstream.New(conn)
 	if err != nil {
@@ -161,7 +161,7 @@ func (c *Client) Connect() error {
 		conn.Close()
 		return err
 	}
-	c.logger.Info("connected to NATS JetStream", "url", c.Config.URL, "tls", conn.TLSRequired() || c.Config.TLS.enabled())
+	c.logger.Info("connected to NATS JetStream", "url", redactURL(c.Config.URL), "tls", conn.TLSRequired() || c.Config.TLS.enabled())
 	return nil
 }
 
